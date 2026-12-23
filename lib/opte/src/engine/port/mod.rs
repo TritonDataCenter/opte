@@ -6,6 +6,9 @@
 
 //! A virtual switch port.
 
+pub mod flows;
+
+use self::flows::FlowJournal;
 use super::HdlPktAction;
 use super::LightweightMeta;
 use super::NetworkImpl;
@@ -362,6 +365,7 @@ impl PortBuilder {
             stats: KStatNamed::new("xde", &self.name, stats)?,
             net,
             data: KRwLock::new(data),
+            journal: FlowJournal::new(),
             mtu: self.mtu,
         })
     }
@@ -812,6 +816,7 @@ pub struct Port<N: NetworkImpl> {
     stats: KStatNamed<PortStats>,
     net: N,
     data: KRwLock<PortData>,
+    journal: FlowJournal,
     mtu: Option<NonZeroU32>,
 }
 
@@ -1510,6 +1515,7 @@ impl<N: NetworkImpl> Port<N> {
                             dir,
                             pkt.len() as u64,
                             ufid_in,
+                            &self.journal,
                         ) {
                             Ok(TcpState::Closed) => Some(tcp_flow),
                             Err(TcpFlowStateError::NewFlow { .. }) => {
@@ -2348,6 +2354,8 @@ impl<N: NetworkImpl> Port<N> {
             };
             match tcp_flows.add(*ufid_out, tfes) {
                 Ok(entry) => {
+                    self.journal.record(ufid_out);
+
                     // Evictions are detected in the same manner as in
                     // `new_uft_kstat`: if the flow count has not changed
                     // in response to a successful add, then `entry` has
@@ -2420,6 +2428,7 @@ impl<N: NetworkImpl> Port<N> {
             dir.dir(),
             pkt_len,
             ufid_in,
+            &self.journal,
         );
 
         let ufid_inbound = if matches!(
@@ -3193,6 +3202,7 @@ impl TcpFlowEntryState {
         dir: Direction,
         pkt_len: u64,
         ufid_in: Option<&InnerFlowId>,
+        journal: &FlowJournal,
     ) -> result::Result<TcpState, TcpFlowStateError> {
         let mut tfes = self.inner.lock();
         match dir {
@@ -3216,7 +3226,12 @@ impl TcpFlowEntryState {
         let ufid_out = tfes.outbound_ufid;
         let tcp_state = &mut tfes.tcp_state;
 
-        tcp_state.process(port_name, dir, &ufid_out, tcp)
+        let before = tcp_state.tcp_state();
+        let next = tcp_state.process(port_name, dir, &ufid_out, tcp);
+        if next.as_ref().ok() != Some(&before) {
+            journal.record(&ufid_out);
+        }
+        next
     }
 }
 

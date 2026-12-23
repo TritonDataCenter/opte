@@ -23,6 +23,7 @@ use alloc::vec::Vec;
 use core::fmt;
 use core::num::NonZeroU16;
 use core::num::NonZeroU32;
+use core::ops::Bound;
 use core::sync::atomic::AtomicBool;
 use core::sync::atomic::AtomicU64;
 use core::sync::atomic::Ordering;
@@ -147,6 +148,12 @@ pub trait FlowEntryInfo: fmt::Debug + Send + Sync {
     /// Mark this flow entry, and all those which depend on it for validity,
     /// as being invalid.
     fn mark_evicted(&self);
+
+    /// The last time this entry or any of its children was hit.
+    ///
+    /// A packet which matches a child does not touch the parent, so the
+    /// parent's own time can be long out of date.
+    fn last_active(&self) -> Moment;
 }
 
 impl<S: FlowState> FlowEntryInfo for FlowEntry<S> {
@@ -212,6 +219,16 @@ impl<S: FlowState> FlowEntryInfo for FlowEntry<S> {
                 }
             }
         }
+    }
+
+    fn last_active(&self) -> Moment {
+        let mut last = self.last_hit();
+        for maybe_child in &*self.lifetime.children.read() {
+            if let Some(child) = maybe_child.0.upgrade() {
+                last = last.max(child.last_active());
+            }
+        }
+        last
     }
 }
 
@@ -457,6 +474,17 @@ impl<S: FlowState> FlowTable<S> {
         self.map.remove(flow)
     }
 
+    /// Live entries in ID order, starting after `after`.
+    pub(crate) fn iter_after(
+        &self,
+        after: Option<&InnerFlowId>,
+    ) -> impl Iterator<Item = (&InnerFlowId, &Arc<FlowEntry<S>>)> {
+        let start = after.map_or(Bound::Unbounded, Bound::Excluded);
+        self.map
+            .range((start, Bound::Unbounded))
+            .filter(|(_, entry)| !entry.is_killed())
+    }
+
     pub fn iter(
         &self,
     ) -> impl Iterator<Item = (&InnerFlowId, &Arc<FlowEntry<S>>)> {
@@ -638,6 +666,10 @@ impl<S: FlowState> FlowEntry<S> {
 
     pub fn last_hit(&self) -> Moment {
         Moment::from_raw_nanos(self.lifetime.last_hit.load(Ordering::Relaxed))
+    }
+
+    pub(crate) fn set_last_hit(&self, at: Moment) {
+        self.lifetime.last_hit.store(at.raw(), Ordering::Relaxed);
     }
 
     /// Returns whether this flow entry has explicitly been marked as invalid

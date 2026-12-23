@@ -142,6 +142,11 @@ impl<T: KStatProvider> KStatNamed<T> {
             )
         };
 
+        // A duplicate name or a failed allocation.
+        if ksp.is_null() {
+            return Err(Error::Create(name.to_string()));
+        }
+
         if let Err(e) = vals.init() {
             // Safety: We just created this above with kstat_create(9F).
             unsafe { kstat_delete(ksp) };
@@ -284,6 +289,7 @@ impl core::ops::SubAssign<u64> for KStatU64 {
 /// A kstat error.
 #[derive(Clone, Debug)]
 pub enum Error {
+    Create(String),
     NameTooLong(String),
     NulChar,
 }
@@ -291,6 +297,8 @@ pub enum Error {
 impl Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         match self {
+            Self::Create(name) => write!(f, "cannot create kstat: {name}"),
+
             Self::NameTooLong(name) => {
                 write!(f, "kstat name too long: {name}")
             }

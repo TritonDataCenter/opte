@@ -127,6 +127,28 @@ impl Default for TcpFlowState {
 }
 
 impl TcpFlowState {
+    /// Rebuild a state exported from another port. `None` if no port could
+    /// have been in it: a closed flow is not tracked, and the closing states
+    /// compare against a guest sequence number they must therefore have.
+    pub(crate) fn from_dump(dump: &TcpFlowStateDump) -> Option<Self> {
+        let closing = matches!(
+            dump.tcp_state,
+            TcpState::LastAck | TcpState::FinWait1 | TcpState::FinWait2
+        );
+        if dump.tcp_state == TcpState::Closed
+            || (closing && dump.guest_seq.is_none())
+        {
+            return None;
+        }
+        Some(Self {
+            tcp_state: dump.tcp_state,
+            guest_seq: dump.guest_seq,
+            guest_ack: dump.guest_ack,
+            remote_seq: dump.remote_seq,
+            remote_ack: dump.remote_ack,
+        })
+    }
+
     /// Transition the TCP state machine based on the inbound packet
     /// metadata and the current TCP state. If an unexpected
     /// transition occurs, then an error is returned.

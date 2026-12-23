@@ -41,6 +41,7 @@ use crate::ddi::kstat::KStatU64;
 use crate::ddi::mblk::MsgBlk;
 use crate::ddi::time::Moment;
 use crate::engine::flow_table::FlowState;
+use alloc::collections::BTreeSet;
 use alloc::ffi::CString;
 use alloc::string::String;
 use alloc::string::ToString;
@@ -57,6 +58,7 @@ use illumos_sys_hdrs::c_char;
 use illumos_sys_hdrs::uintptr_t;
 use opte_api::ActionDescEntryDump;
 use opte_api::Direction;
+use opte_api::OpteError;
 use opte_api::RuleDump;
 use opte_api::RuleId;
 use opte_api::RuleTableEntryDump;
@@ -170,6 +172,11 @@ impl LftOutEntry {
     fn extract_pair(&self) -> InnerFlowId {
         self.in_flow_pair
     }
+
+    /// Whether `entry`, which holds this state, only allows its flow.
+    fn is_allowance(&self, entry: &FlowEntry<Self>) -> bool {
+        matches!(self.action_desc, ActionDescEntry::NoOp) && !entry.is_dirty()
+    }
 }
 
 impl Display for LftOutEntry {
@@ -197,6 +204,14 @@ struct LayerFlowTable {
     count: u32,
     ft_in: FlowTable<ActionDescEntry>,
     ft_out: FlowTable<LftOutEntry>,
+    journal: Option<FlowAdditions>,
+}
+
+/// Flows added while another port copies this layer's.
+struct FlowAdditions {
+    added: BTreeSet<InnerFlowId>,
+    cap: usize,
+    missed: u64,
 }
 
 #[derive(Debug)]
@@ -224,7 +239,22 @@ impl LayerFlowTable {
             self.ft_out.add_unchecked_partner(out_flow, out_entry, &in_lft);
         self.count += 1;
 
+        if let Some(journal) = &mut self.journal {
+            if journal.added.len() < journal.cap {
+                journal.added.insert(out_flow);
+            } else if !journal.added.contains(&out_flow) {
+                journal.missed += 1;
+            }
+        }
+
         (in_lft, out_lft)
+    }
+
+    fn remove_pair(&mut self, flow_out: &InnerFlowId) {
+        if let Some(entry) = self.ft_out.remove(flow_out) {
+            self.ft_in.remove(&entry.state().in_flow_pair);
+        }
+        self.count = self.ft_out.num_flows();
     }
 
     /// Clear all flow table entries.
@@ -326,6 +356,7 @@ impl LayerFlowTable {
         Self {
             count: 0,
             limit,
+            journal: None,
             ft_in: FlowTable::new(port, &format!("{layer}_in"), limit, None),
             ft_out: FlowTable::new(port, &format!("{layer}_out"), limit, None),
         }
@@ -548,6 +579,75 @@ impl Layer {
         }
 
         self.stats.vals.add_rule_called += 1;
+    }
+
+    /// Note the flows added from here on, or stop doing so.
+    pub(crate) fn set_flow_journal(&mut self, cap: Option<usize>) {
+        self.ft.journal = cap.map(|cap| FlowAdditions {
+            added: BTreeSet::new(),
+            cap,
+            missed: 0,
+        });
+    }
+
+    /// Take the flows noted so far, and how many there was no room for.
+    pub(crate) fn take_flow_journal(&mut self) -> (BTreeSet<InnerFlowId>, u64) {
+        match &mut self.ft.journal {
+            Some(j) => (
+                core::mem::take(&mut j.added),
+                core::mem::take(&mut j.missed),
+            ),
+            None => Default::default(),
+        }
+    }
+
+    /// Up to `max` allowed flows by their outbound ID, with the time each
+    /// was last used. Entries with an action descriptor hold resources of
+    /// this port, such as a NAT port, and are left out.
+    pub(crate) fn flows_out_after(
+        &self,
+        after: Option<&InnerFlowId>,
+        max: usize,
+    ) -> Vec<(InnerFlowId, Moment)> {
+        self.ft
+            .ft_out
+            .iter_after(after)
+            .filter(|(_, entry)| entry.state().is_allowance(entry))
+            .take(max)
+            .map(|(id, entry)| (*id, entry.last_active()))
+            .collect()
+    }
+
+    /// When the allowed flow `id` was last used, if the layer has it.
+    pub(crate) fn flow_out_active(&self, id: &InnerFlowId) -> Option<Moment> {
+        let entry = self.ft.ft_out.get(id)?;
+        entry.state().is_allowance(entry).then(|| entry.last_active())
+    }
+
+    /// Allow `flow_out` and its replies, as last used at `last_hit`.
+    /// Returns the inbound and outbound entries.
+    pub(crate) fn import_flow(
+        &mut self,
+        flow_out: InnerFlowId,
+        last_hit: Moment,
+    ) -> result::Result<
+        (Arc<dyn FlowEntryInfo>, Arc<dyn FlowEntryInfo>),
+        OpteError,
+    > {
+        self.ft.remove_pair(&flow_out);
+        if self.ft.count >= self.ft.limit.get() {
+            return Err(OpteError::MaxCapacity(u64::from(self.ft.limit.get())));
+        }
+        let (lft_in, lft_out) =
+            self.ft.add_pair(ActionDescEntry::NoOp, flow_out.mirror(), flow_out);
+        lft_out.set_last_hit(last_hit);
+        self.stats.vals.flows.set(u64::from(self.ft.count));
+        Ok((lft_in, lft_out))
+    }
+
+    pub(crate) fn remove_flow(&mut self, flow_out: &InnerFlowId) {
+        self.ft.remove_pair(flow_out);
+        self.stats.vals.flows.set(u64::from(self.ft.count));
     }
 
     /// Clear all flows from the layer's flow tables.
