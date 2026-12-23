@@ -75,7 +75,7 @@ impl Moment {
     }
 
     /// The moment `millis` before this one, or the clock's start.
-    pub(crate) fn earlier_by_millis(&self, millis: u64) -> Self {
+    pub fn earlier_by_millis(&self, millis: u64) -> Self {
         Self::from_raw_nanos(
             self.raw()
                 .saturating_sub(millis.saturating_mul(NANOS_TO_MILLIS)),
