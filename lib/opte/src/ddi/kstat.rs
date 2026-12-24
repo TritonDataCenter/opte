@@ -85,6 +85,10 @@ pub trait KStatProvider: Send + Sync {
 /// **exactly** once for a given provider. When this value is dropped
 /// the provider is unregistered from the kstats list.
 ///
+/// Statistics are no reason to do without a port. If the kernel cannot
+/// create the kstat, for want of memory or because the name is taken, the
+/// provider counts as usual and is not visible.
+///
 /// ```
 /// use opte::ddi::kstat::{self, KStatNamed, KStatProvider, KStatU64};
 ///
@@ -112,6 +116,7 @@ pub struct KStatNamed<T: KStatProvider> {
     // completed.
     pub vals: Box<T>,
 
+    // Null if the kernel did not create it.
     #[cfg(all(not(feature = "std"), not(test)))]
     ksp: *mut kstat_t,
 }
@@ -142,9 +147,8 @@ impl<T: KStatProvider> KStatNamed<T> {
             )
         };
 
-        // A duplicate name or a failed allocation.
         if ksp.is_null() {
-            return Err(Error::Create(name.to_string()));
+            return Ok(Self { vals, ksp });
         }
 
         if let Err(e) = vals.init() {
@@ -169,6 +173,9 @@ impl<T: KStatProvider> KStatNamed<T> {
 #[cfg(all(not(feature = "std"), not(test)))]
 impl<T: KStatProvider> Drop for KStatNamed<T> {
     fn drop(&mut self) {
+        if self.ksp.is_null() {
+            return;
+        }
         // Safety: We know the ksp is a valid kstat_t because it came
         // from kstat_create(9F).
         unsafe { kstat_delete(self.ksp) };
@@ -289,7 +296,6 @@ impl core::ops::SubAssign<u64> for KStatU64 {
 /// A kstat error.
 #[derive(Clone, Debug)]
 pub enum Error {
-    Create(String),
     NameTooLong(String),
     NulChar,
 }
@@ -297,8 +303,6 @@ pub enum Error {
 impl Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         match self {
-            Self::Create(name) => write!(f, "cannot create kstat: {name}"),
-
             Self::NameTooLong(name) => {
                 write!(f, "kstat name too long: {name}")
             }
