@@ -107,11 +107,8 @@ impl<N: NetworkImpl> Port<N> {
         // The writer excludes packets, so every later change is noted.
         let mut data = self.data.write();
         data.layer_mut(layer)?.set_flow_journal(Some(cap));
-        *self.journal.keys.lock() = JournalKeys {
-            changed: BTreeSet::new(),
-            cap,
-            missed: 0,
-        };
+        *self.journal.keys.lock() =
+            JournalKeys { changed: BTreeSet::new(), cap, missed: 0 };
         self.journal.armed.store(true, Relaxed);
         Ok(())
     }
@@ -168,8 +165,7 @@ impl<N: NetworkImpl> Port<N> {
         };
 
         let now = Moment::now();
-        let mut out =
-            FlowChanges { remaining, missed, ..Default::default() };
+        let mut out = FlowChanges { remaining, missed, ..Default::default() };
         for id in keys {
             match data.layer(layer)?.flow_out_active(&id) {
                 Some(active) => {

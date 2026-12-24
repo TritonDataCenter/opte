@@ -593,10 +593,9 @@ impl Layer {
     /// Take the flows noted so far, and how many there was no room for.
     pub(crate) fn take_flow_journal(&mut self) -> (BTreeSet<InnerFlowId>, u64) {
         match &mut self.ft.journal {
-            Some(j) => (
-                core::mem::take(&mut j.added),
-                core::mem::take(&mut j.missed),
-            ),
+            Some(j) => {
+                (core::mem::take(&mut j.added), core::mem::take(&mut j.missed))
+            }
             None => Default::default(),
         }
     }
@@ -638,8 +637,11 @@ impl Layer {
         if self.ft.count >= self.ft.limit.get() {
             return Err(OpteError::MaxCapacity(u64::from(self.ft.limit.get())));
         }
-        let (lft_in, lft_out) =
-            self.ft.add_pair(ActionDescEntry::NoOp, flow_out.mirror(), flow_out);
+        let (lft_in, lft_out) = self.ft.add_pair(
+            ActionDescEntry::NoOp,
+            flow_out.mirror(),
+            flow_out,
+        );
         lft_out.set_last_hit(last_hit);
         self.stats.vals.flows.set(u64::from(self.ft.count));
         Ok((lft_in, lft_out))
