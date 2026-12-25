@@ -877,9 +877,10 @@ mod test {
         assert_eq!(ft.num_flows(), 1);
         ft.expire_flows(now, |_, _| FLOW_ID_DEFAULT);
         assert_eq!(ft.num_flows(), 1);
-        ft.expire_flows(now + Duration::new(FLOW_DEF_EXPIRE_SECS, 0), |_, _| {
-            FLOW_ID_DEFAULT
-        });
+        ft.expire_flows(
+            now + Duration::new(FLOW_DEF_EXPIRE_SECS, 0),
+            |_, _| FLOW_ID_DEFAULT,
+        );
         assert_eq!(ft.num_flows(), 0);
     }
 
