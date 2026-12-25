@@ -315,9 +315,11 @@ impl<S: FlowState> FlowTable<S> {
         }
     }
 
-    pub fn expire_flows<F>(&mut self, now: Moment, f: F) -> Vec<InnerFlowId>
+    /// Remove the flows that are overdue at `now`, returning what `f` makes
+    /// of each.
+    pub fn expire_flows<F, T>(&mut self, now: Moment, f: F) -> Vec<T>
     where
-        F: Fn(&S) -> InnerFlowId,
+        F: Fn(&InnerFlowId, &S) -> T,
     {
         let name_c = &self.name_c;
         let port_c = &self.port_c;
@@ -346,7 +348,7 @@ impl<S: FlowState> FlowTable<S> {
                     Some(now.raw_millis()),
                 );
                 entry.propagate_last_hit();
-                expired.push(f(entry.state()));
+                expired.push(f(flowid, entry.state()));
                 return false;
             }
 
@@ -873,9 +875,9 @@ mod test {
         ft.add(flowid, ()).unwrap();
         let now = Moment::now();
         assert_eq!(ft.num_flows(), 1);
-        ft.expire_flows(now, |_| FLOW_ID_DEFAULT);
+        ft.expire_flows(now, |_, _| FLOW_ID_DEFAULT);
         assert_eq!(ft.num_flows(), 1);
-        ft.expire_flows(now + Duration::new(FLOW_DEF_EXPIRE_SECS, 0), |_| {
+        ft.expire_flows(now + Duration::new(FLOW_DEF_EXPIRE_SECS, 0), |_, _| {
             FLOW_ID_DEFAULT
         });
         assert_eq!(ft.num_flows(), 0);
@@ -925,15 +927,15 @@ mod test {
         // A flow entry cannot be removed by the timer until all its children
         // have been evicted or expired.
         let t2 = now + Duration::new(FLOW_DEF_EXPIRE_SECS, 0);
-        ft1.expire_flows(t2, |_| FLOW_ID_DEFAULT);
+        ft1.expire_flows(t2, |_, _| FLOW_ID_DEFAULT);
         assert_eq!(ft1.num_flows(), 1);
 
         // If we go via ft2 first, we will be able to remove its entries (which
         // have no children), which in turn makes ft1's entries available for
         // eviction.
-        ft2.expire_flows(t2, |_| FLOW_ID_DEFAULT);
+        ft2.expire_flows(t2, |_, _| FLOW_ID_DEFAULT);
         assert_eq!(ft2.num_flows(), 0);
-        ft1.expire_flows(t2, |_| FLOW_ID_DEFAULT);
+        ft1.expire_flows(t2, |_, _| FLOW_ID_DEFAULT);
         assert_eq!(ft1.num_flows(), 0);
     }
 
@@ -967,7 +969,7 @@ mod test {
 
         // When fe2 is expired, it should pass on its expiry time to fe1.
         let t3 = t2 + Duration::new(FLOW_DEF_EXPIRE_SECS, 0);
-        ft2.expire_flows(t3, |_| FLOW_ID_DEFAULT);
+        ft2.expire_flows(t3, |_, _| FLOW_ID_DEFAULT);
         assert_eq!(ft2.num_flows(), 0);
         assert_eq!(fe1.last_hit(), t2);
     }

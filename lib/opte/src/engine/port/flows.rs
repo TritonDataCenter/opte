@@ -48,8 +48,12 @@ pub struct TcpFlowRecord {
 #[derive(Debug, Default)]
 pub struct FlowChanges {
     pub flows: Vec<FlowRecord>,
-    /// Flows the layer no longer has.
+    /// Flows the layer no longer has. All of them, whatever `max` was: a
+    /// flow left in the copy would admit what this port refuses.
     pub gone: Vec<InnerFlowId>,
+    /// Some removals were not noted, so the copy must drop every flow it
+    /// has before it takes these.
+    pub start_over: bool,
     /// Changes left in the journal.
     pub remaining: usize,
     /// Changes the journal had no room for.
@@ -140,40 +144,52 @@ impl<N: NetworkImpl> Port<N> {
             .collect())
     }
 
-    /// Take up to `max` changes from the journal.
+    /// Take every removal, and up to `max` other changes, from the journal.
     pub fn export_changed_flows(
         &self,
         layer: &str,
         max: usize,
     ) -> Result<FlowChanges> {
         let mut data = self.data.write();
-        let (added, missed) = data.layer_mut(layer)?.take_flow_journal();
-        let (keys, remaining, missed) = {
+        let noted = data.layer_mut(layer)?.take_flow_journal();
+        let data = &*data;
+        let source = data.layer(layer)?;
+        let now = Moment::now();
+
+        // The port lock keeps every other user of the journal out, so what
+        // is taken here can be put back.
+        let (mut changed, missed) = {
             let mut journal = self.journal.keys.lock();
-            for flow in added {
+            for flow in noted.added {
                 journal.insert(flow);
             }
-            let mut keys = Vec::new();
-            while keys.len() < max {
-                match journal.changed.pop_first() {
-                    Some(key) => keys.push(key),
-                    None => break,
-                }
-            }
-            let missed = missed + core::mem::take(&mut journal.missed);
-            (keys, journal.changed.len(), missed)
+            (
+                core::mem::take(&mut journal.changed),
+                core::mem::take(&mut journal.missed),
+            )
         };
-
-        let now = Moment::now();
-        let mut out = FlowChanges { remaining, missed, ..Default::default() };
-        for id in keys {
-            match data.layer(layer)?.flow_out_active(&id) {
-                Some(active) => {
-                    out.flows.push(data.flow_record(id, active, now))
-                }
-                None => out.gone.push(id),
-            }
+        let mut out = FlowChanges {
+            start_over: noted.overflowed,
+            missed: noted.missed + missed,
+            ..Default::default()
+        };
+        for flow in noted.removed {
+            changed.remove(&flow);
+            out.gone.push(flow);
         }
+        changed.retain(|id| match source.flow_out_active(id) {
+            Some(active) if out.flows.len() < max => {
+                out.flows.push(data.flow_record(*id, active, now));
+                false
+            }
+            Some(_) => true,
+            None => {
+                out.gone.push(*id);
+                false
+            }
+        });
+        out.remaining = changed.len();
+        self.journal.keys.lock().changed = changed;
         Ok(out)
     }
 
@@ -253,6 +269,15 @@ impl<N: NetworkImpl> Port<N> {
             lft_out.push_child(&entry);
         }
         self.stats.vals.tcp_flows.set(u64::from(data.tcp_flows.num_flows()));
+        Ok(())
+    }
+
+    /// Remove every flow of `layer`, and all TCP state.
+    pub fn forget_all_flows(&self, layer: &str) -> Result<()> {
+        let mut data = self.data.write();
+        data.layer_mut(layer)?.clear_flows();
+        data.tcp_flows.clear();
+        self.stats.vals.tcp_flows.set(0);
         Ok(())
     }
 

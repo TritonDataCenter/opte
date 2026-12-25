@@ -169,10 +169,6 @@ struct LftOutEntry {
 }
 
 impl LftOutEntry {
-    fn extract_pair(&self) -> InnerFlowId {
-        self.in_flow_pair
-    }
-
     /// Whether `entry`, which holds this state, only allows its flow.
     fn is_allowance(&self, entry: &FlowEntry<Self>) -> bool {
         matches!(self.action_desc, ActionDescEntry::NoOp) && !entry.is_dirty()
@@ -204,14 +200,43 @@ struct LayerFlowTable {
     count: u32,
     ft_in: FlowTable<ActionDescEntry>,
     ft_out: FlowTable<LftOutEntry>,
-    journal: Option<FlowAdditions>,
+    journal: Option<LayerJournal>,
 }
 
-/// Flows added while another port copies this layer's.
-struct FlowAdditions {
-    added: BTreeSet<InnerFlowId>,
+/// Flows added and removed while another port copies this layer's, by their
+/// outbound ID.
+#[derive(Default)]
+pub(crate) struct LayerJournal {
+    pub(crate) added: BTreeSet<InnerFlowId>,
+    pub(crate) removed: BTreeSet<InnerFlowId>,
     cap: usize,
-    missed: u64,
+    /// Additions there was no room for. The copy lacks a flow.
+    pub(crate) missed: u64,
+    /// A removal there was no room for. The copy may allow a flow that this
+    /// layer no longer does.
+    pub(crate) overflowed: bool,
+}
+
+impl LayerJournal {
+    fn add(&mut self, flow: InnerFlowId) {
+        self.removed.remove(&flow);
+        if self.added.len() < self.cap {
+            self.added.insert(flow);
+        } else if !self.added.contains(&flow) {
+            self.missed += 1;
+        }
+    }
+
+    /// `max` is how many flows the layer can have. More than that go only if
+    /// the journal is left unread while flows come and go.
+    fn remove(&mut self, flow: InnerFlowId, max: usize) {
+        self.added.remove(&flow);
+        if self.removed.len() < max {
+            self.removed.insert(flow);
+        } else if !self.removed.contains(&flow) {
+            self.overflowed = true;
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -240,11 +265,7 @@ impl LayerFlowTable {
         self.count += 1;
 
         if let Some(journal) = &mut self.journal {
-            if journal.added.len() < journal.cap {
-                journal.added.insert(out_flow);
-            } else if !journal.added.contains(&out_flow) {
-                journal.missed += 1;
-            }
+            journal.add(out_flow);
         }
 
         (in_lft, out_lft)
@@ -257,8 +278,18 @@ impl LayerFlowTable {
         self.count = self.ft_out.num_flows();
     }
 
+    /// Note that `out_flow` is gone.
+    fn note_removed(&mut self, out_flow: InnerFlowId) {
+        if let Some(journal) = &mut self.journal {
+            journal.remove(out_flow, self.limit.get() as usize);
+        }
+    }
+
     /// Clear all flow table entries.
     fn clear(&mut self) {
+        if let Some(journal) = &mut self.journal {
+            journal.overflowed = true;
+        }
         self.ft_in.clear();
         self.ft_out.clear();
         self.count = 0;
@@ -271,10 +302,12 @@ impl LayerFlowTable {
     fn expire_flows(&mut self, now: Moment) {
         // Flow table in/out entries share a lifetime struct, so it's irrelevant
         // which of these tables we check first.
-        let to_expire =
-            self.ft_out.expire_flows(now, LftOutEntry::extract_pair);
-        for flow in to_expire {
-            self.ft_in.expire(&flow);
+        let to_expire = self
+            .ft_out
+            .expire_flows(now, |out, entry| (*out, entry.in_flow_pair));
+        for (out_flow, in_flow) in to_expire {
+            self.ft_in.expire(&in_flow);
+            self.note_removed(out_flow);
         }
         self.count = self.ft_out.num_flows();
     }
@@ -320,6 +353,7 @@ impl LayerFlowTable {
         &mut self,
         flow: &InnerFlowId,
     ) -> Option<Arc<FlowEntry<LftOutEntry>>> {
+        self.note_removed(*flow);
         self.ft_out.remove(flow)
     }
 
@@ -581,20 +615,18 @@ impl Layer {
         self.stats.vals.add_rule_called += 1;
     }
 
-    /// Note the flows added from here on, or stop doing so.
+    /// Note the flows added and removed from here on, or stop doing so.
     pub(crate) fn set_flow_journal(&mut self, cap: Option<usize>) {
-        self.ft.journal = cap.map(|cap| FlowAdditions {
-            added: BTreeSet::new(),
-            cap,
-            missed: 0,
-        });
+        self.ft.journal =
+            cap.map(|cap| LayerJournal { cap, ..Default::default() });
     }
 
-    /// Take the flows noted so far, and how many there was no room for.
-    pub(crate) fn take_flow_journal(&mut self) -> (BTreeSet<InnerFlowId>, u64) {
+    /// Take what was noted so far.
+    pub(crate) fn take_flow_journal(&mut self) -> LayerJournal {
         match &mut self.ft.journal {
             Some(j) => {
-                (core::mem::take(&mut j.added), core::mem::take(&mut j.missed))
+                let next = LayerJournal { cap: j.cap, ..Default::default() };
+                core::mem::replace(j, next)
             }
             None => Default::default(),
         }
@@ -939,6 +971,7 @@ impl Layer {
             self.stats.vals.evictions.incr(1);
             self.ft.ft_out.expire(&out_key);
             self.ft.ft_in.expire(&in_key);
+            self.ft.note_removed(out_key);
             self.ft.count = self.ft.ft_out.num_flows();
         }
     }
